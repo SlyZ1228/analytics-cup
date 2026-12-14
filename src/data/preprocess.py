@@ -4,14 +4,39 @@ from pathlib import Path
 import polars as pl
 from numpy import float64
 
+from src.data import schemas
+from src.data.participation import activity_tables, extract_participation
+
+ROOT = Path(__file__).resolve().parents[2]
+DATASET_FPS = 10.0
+VELOCITY_WINDOW = 6
+MAX_QC_SPEED_MPS = 12.0
+
 pl.Config.set_tbl_rows(50)
 pl.Config.set_tbl_cols(20)
 
 
-def process_metadata(match_id):
-    match_dir = Path(__file__).resolve().parents[2] / f"data/raw/{match_id}"
+def process_metadata(match_id: int, *, raw_dir: Path = ROOT / "data/raw"):
+    """Return match, roster and original participation sequences (three DataFrames)."""
+    match_dir = Path(raw_dir) / str(match_id)
     with open(match_dir / f"{match_id}_match.json", "r", encoding="utf-8") as file:
         meta = json.load(file)
+
+    if meta["id"] != match_id or isinstance(meta["id"], bool):
+        raise ValueError(f"Metadata/inventory match ID mismatch: {match_id}")
+    if meta["home_team"]["id"] == meta["away_team"]["id"]:
+        raise ValueError("Home/away teams must differ")
+    for value in (meta["id"], meta["home_team"]["id"], meta["away_team"]["id"]):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError("Metadata identifiers must be integers")
+    directions = {"left_to_right": 1, "right_to_left": -1}
+    if len(meta["home_team_side"]) < 2 or any(
+        side not in directions for side in meta["home_team_side"][:2]
+    ):
+        raise ValueError("Unsupported home_team_side values")
+    for name in ("pitch_length", "pitch_width"):
+        if not 0 < float(meta[name]) < float("inf"):
+            raise ValueError(f"Invalid {name}")
 
     match_meta = {
         "match_id": meta["id"],
@@ -21,9 +46,9 @@ def process_metadata(match_id):
         "away_team_name": meta["away_team"]["name"],
         "pitch_length": float64(meta["pitch_length"]),
         "pitch_width": float64(meta["pitch_width"]),
-        "home_direction_p1": 1 if meta["home_team_side"][0] == "left_to_right" else -1,
-        "home_direction_p2": 1 if meta["home_team_side"][1] == "left_to_right" else -1,
-        "fps": 10,
+        "home_direction_p1": directions[meta["home_team_side"][0]],
+        "home_direction_p2": directions[meta["home_team_side"][1]],
+        "fps": DATASET_FPS,
         "has_tracking": (
             match_dir / f"{match_id}_tracking_extrapolated.jsonl"
         ).is_file(),
@@ -33,6 +58,26 @@ def process_metadata(match_id):
 
     player_meta = []
     for player in meta["players"]:
+        if not isinstance(player["id"], int) or isinstance(player["id"], bool):
+            raise ValueError("Roster identifiers must be integers")
+        if (
+            not isinstance(player["player_role"]["name"], str)
+            or not player["player_role"]["name"]
+        ):
+            raise ValueError("Missing roster role")
+        if player["team_id"] not in (
+            match_meta["home_team_id"],
+            match_meta["away_team_id"],
+        ):
+            raise ValueError(f"Unknown roster team for player {player['id']}")
+        playing = player.get("playing_time") or {}
+        known_unused = (
+            player["start_time"] is None
+            and player["end_time"] is None
+            and not playing.get("total")
+            and not playing.get("by_period")
+            and not playing.get("sequences")
+        )
         temp = {
             "match_id": meta["id"],
             "player_id": player["id"],
@@ -45,6 +90,7 @@ def process_metadata(match_id):
             "is_goalkeeper": player["player_role"]["name"] == "Goalkeeper",
             "start_time": player["start_time"],
             "end_time": player["end_time"],
+            "participation_known": bool(playing.get("sequences")) or known_unused,
         }
         player_meta.append(temp)
 
@@ -68,16 +114,23 @@ def process_metadata(match_id):
     # print(players)
     # print(match_table)
     # Unused substitutes cannot have an end time.
-    assert players.filter(
+    if not players.filter(
         pl.col("start_time_s").is_null() & pl.col("end_time_s").is_not_null()
-    ).is_empty()
+    ).is_empty():
+        raise ValueError("Exit clock without entry clock")
     # Exit time cannot precede entry time,
     # assuming a comparable game-clock convention.
-    assert players.filter(pl.col("end_time_s") < pl.col("start_time_s")).is_empty()
+    if not players.filter(pl.col("end_time_s") < pl.col("start_time_s")).is_empty():
+        raise ValueError("Exit clock precedes entry clock")
     # Starters must have participated.
-    assert players.filter(pl.col("is_starter") & ~pl.col("did_play")).is_empty()
+    if not players.filter(pl.col("is_starter") & ~pl.col("did_play")).is_empty():
+        raise ValueError("Starter did not participate")
 
-    return match_table, players
+    match_table = schemas.conform(match_table, schemas.MATCHES)
+    players = schemas.conform(players, schemas.PLAYERS).sort("match_id", "player_id")
+    schemas.unique_keys(players, ["match_id", "player_id"])
+    participation = extract_participation(meta)
+    return match_table, players, participation
 
 
 def _tracking_diagnostics(tracking_table: pl.DataFrame) -> pl.DataFrame:
@@ -101,8 +154,16 @@ def _tracking_diagnostics(tracking_table: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def process_tracking(match_id, player_df, *, diagnostics: bool = False):
-    match_dir = Path(__file__).resolve().parents[2] / f"data/raw/{match_id}"
+def process_tracking(
+    match_id,
+    player_df,
+    participation_df,
+    match_metadata,
+    *,
+    diagnostics: bool = False,
+    raw_dir: Path = ROOT / "data/raw",
+):
+    match_dir = Path(raw_dir) / str(match_id)
 
     match_players = player_df.filter(pl.col("match_id") == match_id)
 
@@ -123,7 +184,13 @@ def process_tracking(match_id, player_df, *, diagnostics: bool = False):
     away_ids = match_players.filter(~pl.col("is_home"))["player_id"].to_list()
     known_ids = home_ids + away_ids
 
-    tracking = pl.read_ndjson(match_dir / f"{match_id}_tracking_extrapolated.jsonl")
+    # Some releases begin with thousands of null/empty audit frames. Infer across
+    # the file rather than freezing the first 100 records' Null dtypes. This is
+    # one DataFrame materialization; schema inference may perform an extra pass.
+    tracking = pl.read_ndjson(
+        match_dir / f"{match_id}_tracking_extrapolated.jsonl", infer_schema_length=None
+    )
+    tracking = _normalize_raw(tracking)
 
     p_id = pl.element().struct.field("player_id")
     p_det = pl.element().struct.field("is_detected")
@@ -188,47 +255,45 @@ def process_tracking(match_id, player_df, *, diagnostics: bool = False):
         pl.col("player_data")
         .list.eval(p_id.is_in(home_ids).sum())
         .list.first()
-        .cast(pl.Int8)
+        .cast(pl.Int32)
         .alias("n_raw_home_players"),
         pl.col("player_data")
         .list.eval(p_id.is_in(away_ids).sum())
         .list.first()
-        .cast(pl.Int8)
+        .cast(pl.Int32)
         .alias("n_raw_away_players"),
         pl.col("player_data")
         .list.eval((p_id.is_null() | ~p_id.is_in(known_ids)).sum())
         .list.first()
-        .cast(pl.Int8)
+        .cast(pl.Int32)
         .alias("n_unknown_roster_players"),
         # Detection provenance counts (detected + extrapolated + unknown == total entries)
         pl.col("player_data")
         .list.eval(p_det.sum())
         .list.first()
-        .cast(pl.Int8)
+        .cast(pl.Int32)
         .alias("n_detected_players"),
         pl.col("player_data")
         .list.eval((~p_det).sum())
         .list.first()
-        .cast(pl.Int8)
+        .cast(pl.Int32)
         .alias("n_extrapolated_players"),
         pl.col("player_data")
         .list.eval(p_det.is_null().sum())
         .list.first()
-        .cast(pl.Int8)
+        .cast(pl.Int32)
         .alias("n_unknown_detection_players"),
     )
 
-    assert frame_metadata.height == tracking.height, (
-        f"Row count mismatch: {frame_metadata.height} != {tracking.height}"
-    )
-    assert not frame_metadata.select("frame").is_duplicated().any(), (
-        f"Duplicate frames detected in match {match_id}"
+    schemas.unique_keys(frame_metadata, ["match_id", "frame"])
+    membership, expected, boundaries = activity_tables(
+        frame_metadata, match_players, participation_df, home_team_id, away_team_id
     )
 
     # --- Player-frame tracking table & trailing OLS velocity ---
-    W = 6  # 6 consecutive observations (0.5 s at 10 Hz)
-    DT = 0.1  # 10 Hz -> 0.1 s per frame
-    MAX_SPEED = 12.0  # m/s
+    W = VELOCITY_WINDOW
+    DT = 1.0 / match_metadata["fps"][0]
+    MAX_SPEED = MAX_QC_SPEED_MPS
 
     tracking_table = (
         tracking.select("frame", "period", "player_data")
@@ -236,18 +301,67 @@ def process_tracking(match_id, player_df, *, diagnostics: bool = False):
         .explode("player_data")
         .unnest("player_data")
         .join(
-            match_players.select("player_id", "is_goalkeeper", "team_id"),
+            match_players.select(
+                "player_id", "is_goalkeeper", "team_id", "participation_known"
+            ),
             on="player_id",
             how="left",
             validate="m:1",
         )
         .with_columns(pl.lit(match_id, dtype=pl.Int64).alias("match_id"))
+        .with_row_index("_row_id")
+        .join(
+            membership.select(
+                "match_id", "frame", "player_id", "participation_sequence_id"
+            ),
+            on=["match_id", "frame", "player_id"],
+            how="left",
+            validate="m:1",
+        )
+        .join(
+            boundaries,
+            on=["match_id", "frame", "player_id"],
+            how="left",
+            validate="m:1",
+        )
+        .with_columns(
+            pl.col("participation_sequence_id").is_not_null().alias("is_active"),
+            (pl.col("x").is_finite() & pl.col("y").is_finite())
+            .fill_null(False)
+            .alias("valid_position"),
+            pl.lit(False).alias("is_interpolated"),
+        )
+        .with_columns(
+            pl.when(pl.col("is_active"))
+            .then(pl.lit("active"))
+            .when(
+                pl.col("participation_known").fill_null(False)
+                & pl.col("period").is_in([1, 2]).fill_null(False)
+                & ~pl.col("_boundary").fill_null(False)
+            )
+            .then(pl.lit("inactive"))
+            .otherwise(pl.lit("unknown"))
+            .alias("participation_status"),
+            pl.when(pl.col("valid_position"))
+            .then(
+                (pl.col("x").abs() > match_metadata["pitch_length"][0] / 2)
+                | (pl.col("y").abs() > match_metadata["pitch_width"][0] / 2)
+            )
+            .otherwise(None)
+            .alias("outside_pitch"),
+            (
+                pl.col("is_active")
+                & pl.col("valid_position")
+                & pl.col("player_id").is_not_null()
+            ).alias("_clean"),
+        )
     )
 
     key_cols = ["match_id", "period", "frame", "player_id"]
-    if tracking_table.select(key_cols).is_duplicated().any():
+    identified = tracking_table.filter(pl.col("player_id").is_not_null())
+    if identified.select(key_cols).is_duplicated().any():
         dup_summary = (
-            tracking_table.group_by(key_cols)
+            identified.group_by(key_cols)
             .len()
             .filter(pl.col("len") > 1)
             .sort("len", descending=True)
@@ -257,27 +371,45 @@ def process_tracking(match_id, player_df, *, diagnostics: bool = False):
             f"in match {match_id}. Sample: {dup_summary.head(5).to_dicts()}"
         )
 
+    group = ["period", "player_id", "_anonymous_id"]
+
     def rsum(expr: pl.Expr) -> pl.Expr:
-        return expr.rolling_sum(window_size=W).over("period", "player_id", "_seg_id")
+        return expr.rolling_sum(window_size=W).over(*group, "_seg_id")
 
     t = pl.col("_t")
-    x = pl.col("x").cast(pl.Float64)
-    y = pl.col("y").cast(pl.Float64)
+    x = pl.when(pl.col("_clean")).then(pl.col("x")).cast(pl.Float64)
+    y = pl.when(pl.col("_clean")).then(pl.col("y")).cast(pl.Float64)
 
     sum_t = rsum(t)
     sum_t2 = rsum(t.pow(2))
     denom = W * sum_t2 - sum_t.pow(2)
 
     tracking_table = (
-        tracking_table.sort("period", "player_id", "frame")
+        tracking_table.with_columns(
+            pl.when(pl.col("player_id").is_null())
+            .then(pl.col("_row_id") + 1)
+            .otherwise(0)
+            .alias("_anonymous_id")
+        )
+        .sort("period", "player_id", "frame", "_row_id")
         .with_columns(
-            pl.col("frame").diff().over("period", "player_id").alias("_frame_diff"),
-            x.diff().over("period", "player_id").alias("_dx"),
-            y.diff().over("period", "player_id").alias("_dy"),
+            pl.col("frame").diff().over(group).alias("_frame_diff"),
+            x.diff().over(group).alias("_dx"),
+            y.diff().over(group).alias("_dy"),
+            (
+                pl.col("_clean")
+                & pl.col("_clean").shift().over(group)
+                & (
+                    pl.col("participation_sequence_id")
+                    == pl.col("participation_sequence_id").shift().over(group)
+                )
+            )
+            .fill_null(False)
+            .alias("_continuous"),
         )
         .with_columns(
             (pl.col("_frame_diff") > 1).fill_null(False).alias("has_frame_gap"),
-            pl.when(pl.col("_frame_diff") == 1)
+            pl.when((pl.col("_frame_diff") == 1) & pl.col("_continuous"))
             .then((pl.col("_dx").pow(2) + pl.col("_dy").pow(2)).sqrt() / DT)
             .cast(pl.Float32)
             .alias("raw_step_speed"),
@@ -293,9 +425,10 @@ def process_tracking(match_id, player_df, *, diagnostics: bool = False):
             (
                 pl.col("_frame_diff").ne(1).fill_null(True)
                 | pl.col("implausible_raw_jump").fill_null(False)
+                | ~pl.col("_continuous")
             )
             .cum_sum()
-            .over("period", "player_id")
+            .over(group)
             .alias("_seg_id"),
         )
         .with_columns(
@@ -309,14 +442,54 @@ def process_tracking(match_id, player_df, *, diagnostics: bool = False):
             .alias("vy"),
         )
         .with_columns(
+            [
+                pl.when(pl.col("vx").is_finite() & pl.col("vy").is_finite())
+                .then(pl.col(axis))
+                .otherwise(None)
+                .alias(axis)
+                for axis in ("vx", "vy")
+            ]
+        )
+        .with_columns(
             (pl.col("vx").pow(2) + pl.col("vy").pow(2))
             .sqrt()
             .cast(pl.Float32)
             .alias("speed")
         )
         .with_columns((pl.col("speed") > MAX_SPEED).alias("implausible_smoothed_speed"))
-        .drop("_frame_diff", "_dx", "_dy", "_t", "_seg_id")
+        .with_columns(
+            (
+                pl.col("_clean")
+                & pl.col("vx").is_finite()
+                & pl.col("vy").is_finite()
+                & pl.col("speed").is_finite()
+                & (pl.col("speed") <= MAX_SPEED)
+            )
+            .fill_null(False)
+            .alias("valid_velocity")
+        )
+        .with_columns(
+            (
+                pl.col("valid_velocity")
+                & pl.col("valid_position")
+                & pl.col("is_active")
+                & pl.col("team_id").is_in([home_team_id, away_team_id])
+                & pl.col("period").is_in([1, 2])
+                & pl.col("player_id").is_not_null()
+                & pl.col("is_goalkeeper").is_not_null()
+            )
+            .fill_null(False)
+            .alias("valid_player")
+        )
     )
+    tracking_table = schemas.conform(tracking_table, schemas.TRACKING)
+    frame_metadata = _frame_quality(
+        frame_metadata, tracking_table, expected, home_team_id, away_team_id
+    )
+    if tracking_table.height != tracking["player_data"].list.len().sum():
+        raise ValueError("Raw player row count did not reconcile")
+    if frame_metadata.height != tracking.height:
+        raise ValueError("Raw frame row count did not reconcile")
 
     if diagnostics:
         print(_tracking_diagnostics(tracking_table))
@@ -324,8 +497,210 @@ def process_tracking(match_id, player_df, *, diagnostics: bool = False):
     return frame_metadata, tracking_table
 
 
+def _normalize_raw(raw: pl.DataFrame) -> pl.DataFrame:
+    """Validate required native fields and supply typed null optional fields."""
+    required = {
+        "frame",
+        "period",
+        "timestamp",
+        "ball_data",
+        "player_data",
+        "possession",
+    }
+    if required - set(raw.columns):
+        raise ValueError(f"Missing raw fields: {sorted(required - set(raw.columns))}")
+    if raw.is_empty() or raw["player_data"].null_count():
+        raise ValueError(
+            "Empty input or unknown player array; expected an explicit list"
+        )
+
+    def noninteger(expr):
+        numeric = expr.cast(pl.Float64, strict=True)
+        return (
+            numeric.is_not_null()
+            & (~numeric.is_finite() | (numeric != numeric.floor()))
+        ).fill_null(False)
+
+    for col in ("frame", "period"):
+        if raw.select(noninteger(pl.col(col)).any()).item():
+            raise ValueError(f"Noninteger raw {col}")
+    specs = {
+        "ball_data": (
+            {
+                "x": pl.Float64,
+                "y": pl.Float64,
+                "z": pl.Float64,
+                "is_detected": pl.Boolean,
+            },
+            {"x", "y"},
+        ),
+        "possession": (
+            {"player_id": pl.Int64, "group": pl.String},
+            {"player_id", "group"},
+        ),
+    }
+    for col, (fields, required_fields) in specs.items():
+        dtype = raw.schema[col]
+        names = set(dtype.to_schema()) if isinstance(dtype, pl.Struct) else set()
+        if required_fields - names:
+            raise ValueError(
+                f"Missing required {col} fields: {required_fields - names}"
+            )
+        if (
+            col == "possession"
+            and raw.select(
+                noninteger(pl.col(col).struct.field("player_id")).any()
+            ).item()
+        ):
+            raise ValueError("Noninteger possession player ID")
+        raw = raw.with_columns(
+            pl.struct(
+                [
+                    (pl.col(col).struct.field(name) if name in names else pl.lit(None))
+                    .cast(typ)
+                    .alias(name)
+                    for name, typ in fields.items()
+                ]
+            ).alias(col)
+        )
+    dtype = raw.schema["player_data"]
+    inner = dtype.inner if isinstance(dtype, pl.List) else None
+    if not isinstance(inner, pl.Struct):
+        if raw["player_data"].list.len().sum() != 0:
+            raise ValueError("player_data must contain player structs")
+        raw = raw.with_columns(
+            pl.col("player_data").cast(
+                pl.List(
+                    pl.Struct(
+                        {
+                            "player_id": pl.Int64,
+                            "x": pl.Float64,
+                            "y": pl.Float64,
+                            "is_detected": pl.Boolean,
+                        }
+                    )
+                )
+            )
+        )
+    else:
+        names = set(inner.to_schema())
+        if {"player_id", "x", "y"} - names:
+            raise ValueError("Missing required player fields")
+        if raw.select(
+            pl.col("player_data")
+            .list.eval(noninteger(pl.element().struct.field("player_id")))
+            .list.any()
+            .any()
+        ).item():
+            raise ValueError("Noninteger tracking player ID")
+        raw = raw.with_columns(
+            pl.col("player_data").list.eval(
+                pl.struct(
+                    [
+                        (
+                            pl.element().struct.field(name)
+                            if name in names
+                            else pl.lit(None)
+                        )
+                        .cast(typ)
+                        .alias(name)
+                        for name, typ in {
+                            "player_id": pl.Int64,
+                            "x": pl.Float64,
+                            "y": pl.Float64,
+                            "is_detected": pl.Boolean,
+                        }.items()
+                    ]
+                )
+            )
+        )
+    return raw.with_columns(
+        pl.col("frame").cast(pl.Int64),
+        pl.col("period").cast(pl.Int8),
+        pl.col("timestamp").cast(pl.String),
+    )
+
+
+def _frame_quality(frames, tracking, expected, home_id, away_id):
+    aggregations = []
+    for label, team in (("home", home_id), ("away", away_id)):
+        eligible = pl.col("valid_player") & (pl.col("team_id") == team)
+        for prefix, extra in (
+            ("n_valid", pl.lit(True)),
+            ("n_detected_valid", pl.col("is_detected") == True),
+            ("n_extrapolated_valid", pl.col("is_detected") == False),
+            ("n_unknown_detection_valid", pl.col("is_detected").is_null()),
+        ):
+            aggregations.append(
+                pl.col("player_id")
+                .filter(eligible & extra)
+                .n_unique()
+                .cast(pl.Int32)
+                .alias(f"{prefix}_{label}_players")
+            )
+    aggregations.extend(
+        [
+            (
+                (pl.col("participation_status") == "inactive")
+                & pl.col("team_id").is_not_null()
+            )
+            .sum()
+            .cast(pl.Int32)
+            .alias("n_inactive_tracked_players"),
+            (
+                (pl.col("participation_status") == "unknown")
+                & pl.col("team_id").is_not_null()
+            )
+            .sum()
+            .cast(pl.Int32)
+            .alias("n_unknown_participation_tracked_players"),
+        ]
+    )
+    counts = tracking.group_by("match_id", "frame").agg(aggregations)
+    frames = frames.join(
+        expected, on=["match_id", "frame"], how="left", validate="1:1"
+    ).join(counts, on=["match_id", "frame"], how="left", validate="1:1")
+    frames = (
+        frames.with_columns(
+            [pl.col(expr.meta.output_name()).fill_null(0) for expr in aggregations]
+        )
+        .with_columns(
+            (pl.col("ball_x").is_finite() & pl.col("ball_y").is_finite())
+            .fill_null(False)
+            .alias("valid_ball_position"),
+            pl.lit(None, dtype=pl.Boolean).alias("in_play"),
+            *[
+                pl.when(pl.col(f"n_valid_{label}_players") > 0)
+                .then(
+                    pl.col(f"n_detected_valid_{label}_players")
+                    / pl.col(f"n_valid_{label}_players")
+                )
+                .otherwise(None)
+                .alias(f"{label}_detection_fraction")
+                for label in ("home", "away")
+            ],
+        )
+        .with_columns(
+            (
+                pl.col("period").is_in([1, 2])
+                & pl.col("valid_ball_position")
+                & (pl.col("n_expected_home_players") == 11)
+                & (pl.col("n_expected_away_players") == 11)
+                & (pl.col("n_valid_home_players") == 11)
+                & (pl.col("n_valid_away_players") == 11)
+                & (pl.col("n_unknown_roster_players") == 0)
+                & (pl.col("n_inactive_tracked_players") == 0)
+                & (pl.col("n_unknown_participation_tracked_players") == 0)
+            )
+            .fill_null(False)
+            .alias("valid_snapshot")
+        )
+    )
+    return schemas.conform(frames, schemas.FRAMES).sort("frame")
+
+
 def clock_to_seconds(column: str) -> pl.Expr:
-    parts = pl.col(column).str.split_exact(":", 2)
+    parts = pl.col(column).cast(pl.String).str.split_exact(":", 2)
 
     return (
         parts.struct.field("field_0").cast(pl.Int32) * 3600
@@ -335,32 +710,6 @@ def clock_to_seconds(column: str) -> pl.Expr:
 
 
 if __name__ == "__main__":
-    meta, players = process_metadata(1874553)
-    # print(players)
-    frames, tracking = process_tracking(1874553, players, diagnostics=True)
-    print(tracking)
-    # match_ids = [d.name for d in Path("/data/raw").iterdir() if d.is_dir()]
-    # match_tables = []
-    # player_tables = []
-    #
-    # for match_id in match_ids:
-    #     # Process metadata
-    #     match_dict, player_dicts = process_metadata(match_id)
-    #
-    #     match_tables.append(match_dict)
-    #     player_tables.append(player_dicts)
-    #
-    #     # Process the large match-specific tables
-    #     frame_df, tracking_df = process_tracking(
-    #         match_id,
-    #         player_df,
-    #     )
-    #
-    #     frame_df.write_parquet(f"data/processed/frames/{match_id}.parquet")
-    #
-    #     tracking_df.write_parquet(f"data/processed/tracking/{match_id}.parquet")
-    #
-    # # Combine only the small metadata tables
-    # pl.DataFrame(match_tables.write_parquet("data/processed/matches.parquet")
-    #
-    # pl.DataFrame(itertools.chain.from_iterable(player_tables)).write_parquet("data/processed/players.parquet")
+    from src.data.pipeline import main
+
+    raise SystemExit(main())
