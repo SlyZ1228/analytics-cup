@@ -498,6 +498,7 @@ if __name__ == "__main__":
         model,
         store_cumulative_hazards=True,
     )
+    print(result.cumulative_hazards.shape)
 
     home_mask = frame.team_ids == frame.home_team_id
     away_mask = frame.team_ids == frame.away_team_id
@@ -590,7 +591,7 @@ if __name__ == "__main__":
     from src.visualization.pitch import plot_pitch_control
     import matplotlib.pyplot as plt
 
-    fig, ax = plot_pitch_control(frame, home_control, result.targets)
+    fig, ax = plot_pitch_control(frame, home_control, result.targets, show_labels=True)
     plt.show()
     # grid = init_grid(105, 68, 2.5)
     # frame = load_snapshot(match_id=1874553, period=2, frame=29152)
