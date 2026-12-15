@@ -26,6 +26,7 @@ class MatchSnapshot:
     timestamp: str | None
     time_s: float | None
     player_ids: NDArray[np.int64]
+    shirt_numbers: NDArray[np.object_]  # (N,), roster integers or None when unknown
     team_ids: NDArray[np.int64]
     positions: NDArray[np.float64]
     velocities: NDArray[np.float64]
@@ -144,12 +145,12 @@ def load_snapshot(
         raise ValueError("Expected and observed active identity sets disagree")
     roster = _read(root / "players.parquet", pl.col("match_id") == match_id)
     matched = players.select("player_id", "team_id", "is_goalkeeper").join(
-        roster.select("player_id", "team_id", "is_goalkeeper"),
+        roster.select("player_id", "team_id", "is_goalkeeper", "shirt_number"),
         on="player_id",
         how="left",
         validate="1:1",
         suffix="_roster",
-    )
+    ).sort("player_id")
     if matched.filter(
         pl.col("team_id_roster").is_null()
         | pl.col("is_goalkeeper_roster").is_null()
@@ -179,6 +180,7 @@ def load_snapshot(
         timestamp=info["timestamp"],
         time_s=info["time_s"],
         player_ids=ids,
+        shirt_numbers=np.array(matched["shirt_number"].to_list(), dtype=object),
         team_ids=teams,
         positions=positions,
         velocities=velocities,

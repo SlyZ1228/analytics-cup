@@ -1,8 +1,11 @@
 """Small synthetic fixtures only. Run: python -B -m unittest discover -s tests -v."""
+import ast
+import copy
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -252,6 +255,7 @@ class PreprocessingTests(unittest.TestCase):
         t.reverse().write_parquet(self.out / "tracking/1.parquet")
         s = load_snapshot(1, 1, 21, processed_dir=self.out)
         np.testing.assert_array_equal(s.player_ids, np.arange(1, 23))
+        np.testing.assert_array_equal(s.shirt_numbers, np.arange(1, 23))
         np.testing.assert_allclose(s.positions[:, 0], np.arange(1, 23)-11+2.2)
         self.assertEqual(s.positions.dtype, np.float64)
         self.assertEqual(s.positions.shape, (22, 2))
@@ -261,6 +265,85 @@ class PreprocessingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Ineligible"): load_snapshot(1, 1, 10, processed_dir=self.out)
         with self.assertRaises(ValueError): load_snapshot(1, 1, 99, processed_dir=self.out)
         with self.assertRaises(ValueError): load_snapshot(1, 3, 21, processed_dir=self.out)
+
+    def test_shirt_numbers_follow_player_identity_through_substitution(self):
+        # Duplicate shirt numbers across teams are legitimate. One missing
+        # display number must not make otherwise valid geometry ineligible.
+        for player in self.meta["players"]:
+            player["number"] = (player["id"] - 1) % 11 + 1
+        self.meta["players"][4]["number"] = None
+        outgoing = self.meta["players"][10]
+        outgoing["end_time"] = "00:00:02"
+        outgoing["playing_time"]["sequences"] = [
+            {"period": "period_1", "start_frame": 0, "end_frame": 20}
+        ]
+        incoming = copy.deepcopy(outgoing)
+        incoming.update(id=31, number=36, start_time="00:00:02", end_time=None)
+        incoming["playing_time"]["sequences"] = [
+            {"period": "period_1", "start_frame": 20, "end_frame": 200}
+        ]
+        self.meta["players"].append(incoming)
+        for frame in range(22, 28):
+            row = copy.deepcopy(self.rows[-1])
+            row["frame"] = frame
+            for player in row["player_data"]:
+                player["x"] += .2
+            self.rows.append(row)
+        for row in self.rows:
+            if row["frame"] >= 20:
+                for player in row["player_data"]:
+                    if player["player_id"] == 11:
+                        player["player_id"] = 31
+        self.publish()
+        # Neither roster nor tracking disk order may determine shirt alignment.
+        for table in ("players.parquet", "tracking/1.parquet"):
+            path = self.out / table
+            pl.read_parquet(path).reverse().write_parquet(path)
+        before = load_snapshot(1, 1, 19, processed_dir=self.out)
+        after = load_snapshot(1, 1, 26, processed_dir=self.out)
+        before_map = dict(zip(before.player_ids, before.shirt_numbers))
+        after_map = dict(zip(after.player_ids, after.shirt_numbers))
+        for player_id in before_map.keys() & after_map.keys():
+            self.assertEqual(before_map[player_id], after_map[player_id])
+        self.assertEqual(before_map[11], 11)
+        self.assertNotIn(11, after_map)
+        self.assertEqual(after_map[31], 36)
+        self.assertEqual(after_map[1], after_map[12])
+        self.assertIsNone(after_map[5])
+        self.assertEqual(after.shirt_numbers.shape, (22,))
+        self.assertEqual(after.shirt_numbers.dtype, np.dtype(object))
+
+    def test_plot_label_text_uses_shirts_and_missing_number_fallback(self):
+        # Exercise the real label-creation code without importing plotting
+        # libraries, rendering a figure, or running the visualization demo.
+        source = ast.parse((ROOT / "src/visualization/pitch.py").read_text())
+        helper = next(node for node in source.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "_place_player_labels")
+        namespace = {"np": np}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), "pitch.py", "exec"), namespace)
+        class LabelCaptured(Exception):
+            pass
+        def annotate(text, **kwargs):
+            raise LabelCaptured(text)
+        canvas = SimpleNamespace(draw=lambda: None, get_renderer=lambda: None)
+        ax = SimpleNamespace(
+            figure=SimpleNamespace(dpi=72., canvas=canvas),
+            transData=SimpleNamespace(transform=np.asarray),
+            bbox=SimpleNamespace(x0=-100., y0=-100., x1=100., y1=100.),
+            annotate=annotate,
+        )
+        snapshot = SimpleNamespace(
+            positions=np.array([[0., 0.]]), ball_position=np.array([5., 5.]),
+            player_ids=np.array([809759]), team_ids=np.array([10]),
+            shirt_numbers=np.array([7], dtype=object),
+        )
+        for anonymize, shirt, expected in ((True, 7, "7"), (False, 7, "809759"), (True, None, "809759")):
+            snapshot.shirt_numbers[0] = shirt
+            with self.subTest(anonymize=anonymize, shirt=shirt):
+                with self.assertRaises(LabelCaptured) as caught:
+                    namespace["_place_player_labels"](ax, snapshot, {10: "blue"}, 15,
+                                                       anonymize=anonymize)
+                self.assertEqual(str(caught.exception), expected)
 
     def test_snapshot_corruption_and_partial_publication(self):
         self.publish()
