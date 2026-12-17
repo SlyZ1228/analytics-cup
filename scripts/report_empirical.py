@@ -1,0 +1,26 @@
+"""Technical cohort diagnostics only; no plots, significance tests or causal claims."""
+import argparse,json,hashlib,sys
+from pathlib import Path
+import numpy as np
+import polars as pl
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from src.analysis.pressing_pipeline import read_results
+from src.data.event_pipeline import read_product
+
+
+def describe(series):
+    x=series.drop_nulls().to_numpy();x=x[np.isfinite(x)]
+    return {'n':len(x),'min':float(x.min()),'median':float(np.median(x)),'mean':float(x.mean()),'p95':float(np.quantile(x,.95)),'max':float(x.max())} if len(x) else {'n':0}
+
+
+def report(root: Path,cohort='pilot'):
+    frames,players,diagnostics=read_results(root,cohort);manifest=json.loads((root/cohort/'run.json').read_text());timing_path=root/cohort/'initial_run.json'
+    if not timing_path.exists() and manifest['skipped_checkpoints']==0:timing_path.write_text(json.dumps(manifest,indent=2),encoding='utf-8')
+    timing_manifest=json.loads(timing_path.read_text()) if timing_path.exists() else manifest
+    ids=manifest['successful_ids'];input_root=Path('data/derived/pressing');source_manifest=json.loads((input_root/'diagnostics/manifest.json').read_text());episodes=pl.concat([read_product(input_root,mid,'episodes') for mid in source_manifest['selected_matches']]).filter(pl.col('episode_id').is_in(ids));schedule=pl.concat([read_product(input_root,mid,'schedule') for mid in source_manifest['selected_matches']]).filter(pl.col('episode_id').is_in(ids));metrics=['defensive_control','mean_local_fragility','max_individual_criticality','dependency_concentration','local_worst_case_control','global_worst_case_control'];primary=frames.filter(pl.col('weight_scheme')=='fixed_15m')
+    report={'scope':'technical_diagnostics_not_research_conclusions','cohort':cohort,'empirical_config_id':manifest['empirical_config_id'],'episodes':len(ids),'matches':episodes['match_id'].n_unique(),'frame_rows':frames.height,'player_rows':players.height,'diagnostic_rows':diagnostics.height,'run_elapsed_seconds':timing_manifest['elapsed_seconds'],'latest_invocation_elapsed_seconds':manifest['elapsed_seconds'],'latest_invocation_cached_episodes':manifest['skipped_checkpoints'],'per_match':episodes.group_by('match_id').len().sort('match_id').to_dicts(),'max_errors':{c:float(diagnostics[c].max()) for c in ['mass_error','team_mass_error','criticality_identity_error','defense_sum_error','attacker_gain_identity_error']},'residual':{c:describe(diagnostics[c]) for c in ['baseline_residual_max','removal_residual_max']},'horizon_warning_observations':int(diagnostics['numerical_horizon_warning'].sum()),'timing':{c:describe(diagnostics[c]) for c in ['load_seconds','evaluation_seconds','baseline_seconds','removal_seconds','aggregation_seconds']},'primary_metrics':{c:describe(primary[c]) for c in metrics},'primary_top_two_margin':describe(primary['top_two_margin']),'undefined_Q_by_scheme':frames.group_by('weight_scheme').agg(pl.col('dependency_concentration').null_count().alias('undefined')).to_dicts(),'undefined_R_by_scheme':players.group_by('weight_scheme').agg(pl.col('replacement_capacity').null_count().alias('undefined')).to_dicts(),'source_sensitivity':{c:int(episodes[c].fill_null(False).sum()) for c in ['continuous_original_role','tracking_agreement_sensitivity','all_ball_detected','both_teams_detected50','both_teams_detected80','all_players_detected']},'provider_outcomes':episodes.group_by('provider_outcome').len().to_dicts(),'negative_time_physical_support_samples':schedule.filter((pl.col('relative_time_s')<0)&pl.col('physical_support')).height,'phase_roles':schedule.group_by('phase_role_status').len().to_dicts(),'tracking_roles':schedule.group_by('tracking_role_status').len().to_dicts(),'actors_not_candidates_observations':diagnostics.filter(pl.col('chain_actors_not_candidates')!='').height,'physical_lead_s':describe(episodes['physical_lead_s']),'terminates_by_3s':episodes.filter(pl.col('elapsed_duration_s')<=3).height,'report_source_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    paired=primary.filter(pl.col('relative_time_s')==0).join(primary.filter(pl.col('relative_time_s')==3),on=['episode_id','weight_scheme'],suffix='_end',validate='1:1').select('episode_id','match_id',*[ (pl.col(c+'_end')-pl.col(c)).alias('delta_'+c) for c in metrics]);paired.write_parquet(root/cohort/'paired_0_to_3_diagnostics.parquet');report['paired_deltas']={c:describe(paired['delta_'+c]) for c in metrics};report['example_frame_rows']=primary.head(11).to_dicts();report['example_player_rows']=players.filter((pl.col('episode_id')==ids[0])&(pl.col('relative_time_s')==0)&(pl.col('weight_scheme')=='fixed_15m')).to_dicts()
+    (root/cohort/'diagnostics_summary.json').write_text(json.dumps(report,indent=2),encoding='utf-8');print(json.dumps({k:report[k] for k in ['episodes','matches','frame_rows','player_rows','diagnostic_rows','horizon_warning_observations','run_elapsed_seconds','max_errors']},indent=2));return report
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',required=True,type=Path);p.add_argument('--cohort',default='pilot',choices=['pilot','main','complete']);a=p.parse_args();report(a.root,a.cohort)

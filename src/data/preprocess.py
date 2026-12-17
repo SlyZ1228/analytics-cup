@@ -1,3 +1,9 @@
+"""Native SkillCorner metadata/tracking transformations and measurement QC.
+
+Raw IDs, frames, clocks, coordinates and observation provenance are retained.
+This module does not define attacking/defending tactical roles, infer live play,
+or normalize direction. Numerical models consume downstream aligned snapshots.
+"""
 import json
 from pathlib import Path
 
@@ -17,7 +23,27 @@ pl.Config.set_tbl_cols(20)
 
 
 def process_metadata(match_id: int, *, raw_dir: Path = ROOT / "data/raw"):
-    """Return match, roster and original participation sequences (three DataFrames)."""
+    """Read native match/roster metadata and preserve participation endpoints.
+
+    Parameters
+    ----------
+    match_id : int
+        Inventory provider match identifier.
+    raw_dir : pathlib.Path
+        Existing raw data root; metadata remains the source of truth.
+
+    Returns
+    -------
+    tuple of polars.DataFrame
+        Match metadata, complete match roster, original participation sequences.
+        Actual pitch dimensions/directions and IDs are retained; fps uses DATASET_FPS.
+
+    Notes
+    -----
+    No team-role or frame-level possession/live-play inference. Missing sequence
+    data is not converted from coarse period summaries into invented intervals.
+    This is an in-memory transformation; persistence is handled separately.
+    """
     match_dir = Path(raw_dir) / str(match_id)
     with open(match_dir / f"{match_id}_match.json", "r", encoding="utf-8") as file:
         meta = json.load(file)
@@ -163,6 +189,37 @@ def process_tracking(
     diagnostics: bool = False,
     raw_dir: Path = ROOT / "data/raw",
 ):
+    """Build one match frame/tracking tables with conservative past-only velocity QC.
+
+    Parameters
+    ----------
+    match_id : int
+        Original provider match identifier.
+    player_df, participation_df, match_metadata : polars.DataFrame
+        Aligned metadata tables from process_metadata, including independent
+        participation sequences, team identities, pitch dimensions and dataset fps.
+    diagnostics : bool
+        Include existing optional diagnostic output; does not redefine eligibility.
+    raw_dir : pathlib.Path
+        Existing raw JSONL root, processed one match at a time.
+
+    Returns
+    -------
+    tuple of polars.DataFrame
+        Frames and player tracking at original 10 Hz, physical schemas enforced.
+        Native x/y, raw clocks/frame IDs and detected/extrapolated/unknown provenance
+        remain distinguishable. Fitted velocities are stored Float32, missing if invalid.
+
+    Notes
+    -----
+    Six-observation trailing OLS spans .5 s on clean 10 Hz segments. Segments
+    reset at periods, gaps, invalid observations, raw jumps and participation changes;
+    no future observations, interpolation or zero-filling are introduced here.
+    Provider extrapolation may itself be offline, so past-only OLS is not proof of
+    prospective source availability. Strict valid_snapshot means complete eligible
+    geometry/participation, not live play, pressing or known possession. No coordinate
+    normalization is stored and finite off-pitch/extrapolated observations are retained.
+    """
     match_dir = Path(raw_dir) / str(match_id)
 
     match_players = player_df.filter(pl.col("match_id") == match_id)
@@ -380,8 +437,11 @@ def process_tracking(
     x = pl.when(pl.col("_clean")).then(pl.col("x")).cast(pl.Float64)
     y = pl.when(pl.col("_clean")).then(pl.col("y")).cast(pl.Float64)
 
+    # All rolling sums share the same past-only player/period/segment window;
+    # missing one coordinate invalidates the common two-dimensional velocity history.
     sum_t = rsum(t)
     sum_t2 = rsum(t.pow(2))
+    # OLS slope denominator; unavailable warm-up histories remain missing, not stationary.
     denom = W * sum_t2 - sum_t.pow(2)
 
     tracking_table = (

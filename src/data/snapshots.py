@@ -14,6 +14,14 @@ from src.data.preprocess import MAX_QC_SPEED_MPS
 
 @dataclass
 class MatchSnapshot:
+    """One strict, unrotated SkillCorner geometric state with aligned identities.
+
+    All player arrays share ascending provider player_id row order; roster shirt
+    numbers are display labels and can repeat across teams. Selection requires
+    eligible 11-v-11 geometry/participation, not live play, known possession, direct
+    detection or exclusively on-pitch observations. Coordinates are native centred
+    metres; velocities are metres/second. Provider extrapolations remain distinct.
+    """
     match_id: int
     period: int
     frame: int
@@ -22,18 +30,18 @@ class MatchSnapshot:
     fps: float
     home_team_id: int
     away_team_id: int
-    home_attacking_direction: int | None
+    home_attacking_direction: int | None  # +1/-1 native home direction; independent of chosen defending team.
     timestamp: str | None
-    time_s: float | None
-    player_ids: NDArray[np.int64]
+    time_s: float | None  # Raw football clock in seconds, not model-relative integration time.
+    player_ids: NDArray[np.int64]  # (N,) provider identities; row indices used by fragility are different.
     shirt_numbers: NDArray[np.object_]  # (N,), roster integers or None when unknown
-    team_ids: NDArray[np.int64]
-    positions: NDArray[np.float64]
-    velocities: NDArray[np.float64]
-    ball_position: NDArray[np.float64]
-    goalkeeper_mask: NDArray[np.bool_]
-    detected_mask: NDArray[np.bool_]
-    extrapolated_mask: NDArray[np.bool_]
+    team_ids: NDArray[np.int64]  # (N,) team identities, same player order; no attack/defense inference.
+    positions: NDArray[np.float64]  # (N,2) native metric x/y, aligned with all masks and IDs.
+    velocities: NDArray[np.float64]  # (N,2) m/s; past-window estimates after stored precision promotion.
+    ball_position: NDArray[np.float64]  # (2,) native metric x/y; same frame as player geometry.
+    goalkeeper_mask: NDArray[np.bool_]  # (N,) roster role; include in baseline, exclude removal candidates.
+    detected_mask: NDArray[np.bool_]  # (N,) directly detected observations.
+    extrapolated_mask: NDArray[np.bool_]  # (N,) provider extrapolations, retained as model inputs.
     ball_is_detected: bool | None
     possession_team_id: int | None
     possession_player_id: int | None
@@ -60,10 +68,30 @@ def _read(path: Path, predicate: pl.Expr):
 def load_snapshot(
     match_id: int, period: int, frame: int, *, processed_dir: Path = DEFAULT_PROCESSED
 ) -> MatchSnapshot:
-    """Load exactly 22 eligible players sorted by ID, rechecking stored geometry/QC.
+    """Load and revalidate one published strict 11-v-11 snapshot.
 
-    Native centered metric positions and m/s velocities; possession/live-play are
-    unnecessary. A publication marker prevents reading a partially replaced pair.
+    Parameters
+    ----------
+    match_id, period, frame : int
+        Original provider identifiers; supported periods 1/2 and raw frame number.
+    processed_dir : pathlib.Path
+        Existing published match-partitioned Parquet root. This function reads only.
+
+    Returns
+    -------
+    MatchSnapshot
+        Exactly 22 unique eligible players in ascending player_id order, aligned
+        geometry/teams/keeper/provenance/shirt arrays, and one finite ball position.
+        Native centred metric geometry, without coordinate rotation or team-role inference.
+
+    Notes
+    -----
+    Rechecks publication markers, participation identity sets, role/roster joins,
+    geometry and velocity QC. Missing/duplicate/ineligible states raise rather than
+    silently dropping players. Stored Float32 velocity/ball values are promoted to
+    Float64, not recovered at higher source precision. Eligibility does not identify
+    live play or validate provider extrapolation accuracy; nullable possession stays
+    nullable. For removal/critical identities use original array rows to index IDs.
     """
     if period not in (1, 2):
         raise ValueError(f"Unsupported period: {period}")

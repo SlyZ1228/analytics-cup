@@ -158,15 +158,23 @@ def _interval_count(extent, spacing, name):
 
 @dataclass(frozen=True)
 class PitchControlModel:
-    reaction_time: float = 0.7
-    max_speed: float = 5
-    arrival_time_sigma: float = 0.45
-    ball_speed: float = 15
-    attackers_control_rate: float = 4.3
-    defenders_control_rate: float = 4.3
-    integration_step: float = 0.05
-    integration_horizon: float = 10
-    gridpoint_spacing: float = 2.5
+    """Provisional movement, arrival and numerical parameters for baseline control.
+
+    All times are seconds and distances metres. ``arrival_time_sigma`` is the
+    arrival-time standard deviation: logistic scale = sqrt(3)*sigma/pi. Parameters
+    are finite real scalars; reaction time may be zero, all others must be positive.
+    The frozen dataclass revalidates replacements. Rates are not soccer-calibrated
+    estimates, and the wrapper uses its explicit per-player rate vector.
+    """
+    reaction_time: float = 0.7  # s; continue observed velocity before running.
+    max_speed: float = 5  # m/s; provisional post-reaction speed.
+    arrival_time_sigma: float = 0.45  # s; arrival-time SD, not raw logistic scale.
+    ball_speed: float = 15  # m/s; hypothetical straight-line ball speed.
+    attackers_control_rate: float = 4.3  # 1/s; provisional team default, explicit rate arrays govern calls.
+    defenders_control_rate: float = 4.3  # 1/s; same policy; no automatic goalkeeper multiplier.
+    integration_step: float = 0.05  # s; requested maximum nominal interval width.
+    integration_horizon: float = 10  # s after ball arrival; retain unresolved mass at U.
+    gridpoint_spacing: float = 2.5  # m; requested maximum nominal target-cell size.
 
     def __post_init__(self):
         for field in fields(self):
@@ -179,25 +187,59 @@ class PitchControlModel:
 
 @dataclass(frozen=True)
 class SpatialGrid:
-    targets: NDArray
-    x_centers: NDArray
-    y_centers: NDArray
-    x_edges: NDArray
-    y_edges: NDArray
-    shape: tuple[int, int]
-    cell_area: float
+    """Equal-area cell centres and their native metric grid metadata.
+
+    Targets flatten a (ny,nx) mesh in C order: x changes fastest. Edges span the
+    complete centred pitch. Requested spacing is a maximum nominal cell size;
+    actual dx/dy may differ after ceil division. Frozen fields do not freeze the
+    underlying NumPy arrays.
+    """
+    targets: NDArray  # (G,2) m; C-flattened mesh, x changes fastest.
+    x_centers: NDArray  # (nx,) m; increasing cell-centre x coordinates.
+    y_centers: NDArray  # (ny,) m; increasing cell-centre y coordinates.
+    x_edges: NDArray  # (nx+1,) m; complete centred pitch x boundaries.
+    y_edges: NDArray  # (ny+1,) m; complete centred pitch y boundaries.
+    shape: tuple[int, int]  # (ny,nx), suitable for target-surface reshape.
+    cell_area: float  # m^2; common dx*dy for all target cells.
 
 
 @dataclass
 class PitchControlResult:
-    individual_control: NDArray
-    residual: NDArray
-    targets: NDArray
+    """Finite-horizon baseline incidence, residual mass and optional reusable H.
 
-    cumulative_hazards: NDArray | None = None
+    Player and target order are inherited from the caller, without team inference.
+    Individual probabilities describe first control under competing hazards, not
+    independent ball-arrival probabilities. Keep residual explicit.
+    """
+    individual_control: NDArray  # (N,G); finite-U first-control incidence, input player order.
+    residual: NDArray  # (G,); uncontrolled mass S(U), never normalize away.
+    targets: NDArray  # (G,2) m; same coordinates/order as output columns.
+
+    cumulative_hazards: NDArray | None = None  # Optional (N,G,K) dimensionless H; includes all baseline players.
 
 
 def init_grid(length: float, width: float, spacing: float) -> SpatialGrid:
+    """Construct equal-area target-cell centres on an actual match pitch.
+
+    Parameters
+    ----------
+    length, width : float
+        Finite positive pitch dimensions in metres, centred on (0,0).
+    spacing : float
+        Finite positive requested maximum cell size in metres.
+
+    Returns
+    -------
+    SpatialGrid
+        Targets (G,2), ordered x-fastest, with shape (ny,nx), symmetric edges,
+        centre vectors and common cell_area in square metres.
+
+    Notes
+    -----
+    nx=ceil(length/spacing), ny=ceil(width/spacing). Cell-area factors cancel
+    in normalized spatial means because every cell has the same area. Guards
+    reject unrepresentable grids; callers must still budget available memory.
+    """
     length = _scalar(length, "length")
     width = _scalar(width, "width")
     spacing = _scalar(spacing, "spacing")
@@ -244,6 +286,25 @@ def init_grid(length: float, width: float, spacing: float) -> SpatialGrid:
 
 
 def init_time_grid(horizon: float, step: float):
+    """Create the inclusive relative-time grid used by numerical integration.
+
+    Parameters
+    ----------
+    horizon, step : float
+        Finite positive seconds. Time zero is hypothetical ball arrival, not the
+        frame clock; step is the requested maximum nominal interval width.
+
+    Returns
+    -------
+    ndarray, shape (K,)
+        Float64 linspace from 0 to horizon, with ceil(horizon/step) intervals,
+        K>=2 and strictly increasing samples.
+
+    Notes
+    -----
+    For nondivisible inputs actual spacing is horizon/ceil(horizon/step).
+    Holding targets, horizon and parameters fixed isolates timestep sensitivity.
+    """
     horizon = _scalar(horizon, "horizon")
     step = _scalar(step, "step")
     n_intervals = _interval_count(horizon, step, "time")
@@ -267,6 +328,31 @@ def time_to_intercept(
     reaction_time: float,
     max_speed: float,
 ):
+    """Expected interception time under the simplified reaction/run model.
+
+    Parameters
+    ----------
+    positions, velocities : array_like, shape (N,2)
+        Aligned player positions (metres) and velocities (metres/second).
+    targets : array_like, shape (G,2)
+        Target coordinates in the same metric frame as positions.
+    reaction_time : float
+        Finite nonnegative seconds of continuing current velocity.
+    max_speed : float
+        Finite positive subsequent running speed, metres/second.
+
+    Returns
+    -------
+    ndarray, shape (N,G)
+        Float64 tau = reaction_time + distance(target,reaction_position)/max_speed,
+        in seconds since the snapshot; same player/target order.
+
+    Notes
+    -----
+    All arrays must be finite real nonempty data and are promoted before
+    arithmetic. This instantaneous projection has no acceleration dynamics or
+    observed-speed cap. Reaction overshoot precludes global monotonicity in speed.
+    """
     positions = _array(positions, "positions", (None, 2))
     velocities = _array(velocities, "velocities", positions.shape)
     targets = _array(targets, "targets", (None, 2))
@@ -274,6 +360,7 @@ def time_to_intercept(
     max_speed = _scalar(max_speed, "max_speed")
     # calculate time to intercept
     with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+        # Project current motion through reaction; subsequent travel uses model max_speed.
         reaction_adj_pos = positions + reaction_time * velocities
         diff = targets[None, :, :] - reaction_adj_pos[:, None, :]
         result = reaction_time + np.linalg.norm(diff, axis=-1) / max_speed
@@ -283,6 +370,28 @@ def time_to_intercept(
 def ball_arrival_times(
     ball_position: NDArray[np.float64], targets: NDArray[np.float64], ball_speed: float
 ):
+    """Hypothetical straight-line ball travel time to each target.
+
+    Parameters
+    ----------
+    ball_position : array_like, shape (2,)
+        Finite ball location in metres; (1,2) or per-target balls are rejected.
+    targets : array_like, shape (G,2)
+        Finite nonempty target locations in the same coordinate frame.
+    ball_speed : float
+        Finite positive constant speed in metres/second.
+
+    Returns
+    -------
+    ndarray, shape (G,)
+        Float64 distance/speed, seconds since the snapshot; zero at the ball.
+
+    Notes
+    -----
+    No pass trajectory, height, receiver or observed ball velocity is inferred.
+    This target-dependent time shifts arrival hazards; it is not an extra integration
+    interval before relative time zero.
+    """
     ball_position = _array(ball_position, "ball_position", (2,))
     targets = _array(targets, "targets", (None, 2))
     ball_speed = _scalar(ball_speed, "ball_speed")
@@ -298,24 +407,30 @@ def prob_arrival(
     relative_times: NDArray[np.float64],
     arrival_time_sigma: float,
 ) -> NDArray[np.float64]:
-    """
-    Calculate cumulative player arrival probabilities.
+    """Marginal logistic player-arrival CDF evaluated at ball arrival plus u.
 
     Parameters
     ----------
-    time_to_intercept : (N, G)
-        Expected player interception times in seconds.
-    ball_arrivals : (G,)
-        Hypothetical ball arrival time at each target.
-    relative_times : (K,)
-        Evaluation times relative to ball arrival.
+    time_to_intercept : array_like, shape (N,G)
+        Finite nonnegative expected tau, seconds since the snapshot.
+    ball_arrivals : array_like, shape (G,)
+        Finite nonnegative hypothetical Tb, seconds since the snapshot.
+    relative_times : array_like, shape (K,)
+        Finite nonnegative u since ball arrival; strictly increasing for K>1.
+        Single/late queries are allowed; an origin of zero is not required here.
     arrival_time_sigma : float
-        Standard deviation of arrival-time uncertainty.
+        Finite positive arrival-time standard deviation in seconds.
 
     Returns
     -------
-    arrival_probs : (N, G, K)
-        Cumulative arrival probabilities.
+    ndarray, shape (N,G,K)
+        Float64 F_j=logistic(pi*(Tb+u-tau_j)/(sqrt(3)*sigma)), in [0,1].
+
+    Notes
+    -----
+    CDFs are marginal across players and may sum above one. F(0) need not be
+    zero. This is not the eventual probability of winning the competing-control race.
+    Stable expit handles large represented positive/negative logistic arguments.
     """
     time_to_intercept, ball_arrivals, relative_times, arrival_time_sigma = (
         _arrival_inputs(
@@ -325,6 +440,7 @@ def prob_arrival(
     # calculate logistic arrival probability
     with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
         alpha = np.pi / (np.sqrt(3) * arrival_time_sigma)
+        # Broadcast (N,G), (G,), (K,) into player/target/time; u starts at ball arrival.
         time_differences = (
             ball_arrivals[None, :, None]
             + relative_times[None, None, :]
@@ -335,6 +451,25 @@ def prob_arrival(
 
 
 def cause_specific_hazards(arrival_probabilities: NDArray, control_rates: NDArray):
+    """Convert marginal arrival probabilities into cause-specific control rates.
+
+    Parameters
+    ----------
+    arrival_probabilities : array_like, shape (N,G,K)
+        Finite real probabilities in [0,1], with nonempty axes.
+    control_rates : array_like, shape (N,)
+        Finite nonnegative individual lambda values, inverse seconds.
+
+    Returns
+    -------
+    ndarray, shape (N,G,K)
+        Float64 h_j=lambda_j*F_j, a conditional rate per second, not a probability.
+
+    Notes
+    -----
+    Zero lambda is permitted; h can exceed one and must not be normalized
+    across players. Team/goalkeeper policy is supplied through caller rates.
+    """
     arrival_probabilities = _array(
         arrival_probabilities, "arrival_probabilities", (None, None, None)
     )
@@ -352,6 +487,34 @@ def cumulative_hazards(
     control_rates: NDArray,
     arrival_time_sigma: float,
 ):
+    """Analytical integrated hazard from hypothetical ball arrival to u.
+
+    Parameters
+    ----------
+    time_to_intercept : array_like, shape (N,G)
+        Finite nonnegative tau, seconds since snapshot.
+    ball_arrivals : array_like, shape (G,)
+        Finite nonnegative target-dependent Tb, seconds since snapshot.
+    relative_times : array_like, shape (K,)
+        Nonnegative finite u, strictly increasing for K>1; late/single queries allowed.
+    control_rates : array_like, shape (N,)
+        Finite nonnegative lambda, inverse seconds; zero rates allowed.
+    arrival_time_sigma : float
+        Finite positive arrival-time standard deviation, seconds.
+
+    Returns
+    -------
+    ndarray, shape (N,G,K)
+        Float64 dimensionless H_j(u)=integral_0^u h_j(v)dv. H(0)=0, even when
+        h(0)>0; H is not bounded by one. Same player/target/time indexing.
+
+    Notes
+    -----
+    Uses the softplus antiderivative with lower limit Tb. logaddexp avoids
+    naive exponent overflow, but subtraction can lose small increments at extreme
+    arguments. Finite/nonnegative results and an evaluated zero origin are checked;
+    this does not certify accuracy for all representable magnitudes.
+    """
     time_to_intercept, ball_arrivals, relative_times, arrival_time_sigma = (
         _arrival_inputs(
             time_to_intercept, ball_arrivals, relative_times, arrival_time_sigma
@@ -362,6 +525,8 @@ def cumulative_hazards(
         alpha = np.pi / (np.sqrt(3) * arrival_time_sigma)
         b_jg = alpha * (ball_arrivals - time_to_intercept)
         z_jgk = b_jg[:, :, None] + (alpha * relative_times[None, None, :])
+        # Subtract the lower-limit antiderivative so already-arrived players still have H(0)=0.
+        # logaddexp avoids exponent overflow; extreme large-value subtraction can still cancel.
         q = np.logaddexp(0.0, z_jgk) - np.logaddexp(0.0, b_jg)[:, :, None]
         result = (control_rates[:, None, None] / alpha) * q
     _finite_result(result, "cumulative_hazards")
@@ -372,6 +537,25 @@ def cumulative_hazards(
 
 
 def survival_function(cumulative_hazards: NDArray):
+    """Probability that no player has controlled the target by relative time u.
+
+    Parameters
+    ----------
+    cumulative_hazards : array_like, shape (N,G,K)
+        Finite nonnegative, nondecreasing dimensionless H with nonempty axes.
+        Direct late or single-time queries are permitted.
+
+    Returns
+    -------
+    ndarray, shape (G,K)
+        Float64 S=exp(-sum_players H), between zero and one. S starts at one
+        when supplied H starts at zero; negligible tails may underflow to zero.
+
+    Notes
+    -----
+    Sum over players, never targets or time. Includes both teams/keepers
+    when their H rows are supplied. Uncontrolled mass is a state, not missing data.
+    """
     cumulative_hazards = _cumulative(cumulative_hazards)
     with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
         agg = cumulative_hazards.sum(axis=(0))
@@ -384,6 +568,30 @@ def integrate_control_trapezoidal(
     survival: NDArray,
     relative_times: NDArray,
 ):
+    """Diagnostic trapezoidal integral of each first-control density S*h_j.
+
+    Parameters
+    ----------
+    hazards : array_like, shape (N,G,K)
+        Finite nonnegative rates per second, not necessarily monotone.
+    survival : array_like, shape (G,K)
+        Finite [0,1], starts at one, nonincreasing. Caller must supply the
+        corresponding competition; exact h/S consistency cannot be proved here.
+    relative_times : array_like, shape (K,)
+        Finite seconds from zero, K>=2 and strictly increasing; nonuniform allowed.
+
+    Returns
+    -------
+    ndarray, shape (N,G)
+        Float64 approximate incidence. Coarse steps may exceed probability bounds
+        or fail conservation; this diagnostic output is not normalized.
+
+    Notes
+    -----
+    Use independent quadrature or refinement to assess accuracy. The primary
+    integrate_control method instead uses exact interval mass under its allocation
+    approximation. This helper does not infer an H from trapezoidal integration.
+    """
     from scipy.integrate import trapezoid
 
     hazards = _array(hazards, "hazards", (None, None, None))
@@ -405,6 +613,29 @@ def integrate_control_trapezoidal(
 
 
 def integrate_control(cumulative_hazards: NDArray, survival: NDArray):
+    """Allocate exact interval event mass using integrated-hazard shares.
+
+    Parameters
+    ----------
+    cumulative_hazards : array_like, shape (N,G,K)
+        Finite nonnegative nondecreasing H, K>=2, initial H exactly zero.
+    survival : array_like, shape (G,K)
+        Finite [0,1], initial one and nonincreasing; must match exp(-sum H)
+        within atol=rtol=1e-12. Player/target/time axes must match exactly.
+
+    Returns
+    -------
+    ndarray, shape (N,G)
+        Float64 finite-horizon first-control probabilities, retaining caller row
+        and target order. Residual is survival[:,-1], accounted separately.
+
+    Notes
+    -----
+    Interval k has mass S[k]*(1-exp(-sum_j delta_H_j)), split by
+    delta_H_j/sum(delta_H). Zero increments allocate zero. Proportional hazards
+    within an interval give exact allocation; changing shares introduce quadrature
+    error even though mass is conserved. No clipping/residual normalization.
+    """
     cumulative_hazards = _cumulative(cumulative_hazards, integration=True)
     survival = _survival(
         survival, cumulative_hazards.shape[1], cumulative_hazards.shape[2]
@@ -417,7 +648,9 @@ def integrate_control(cumulative_hazards: NDArray, survival: NDArray):
             )
         delta_H = np.diff(cumulative_hazards, axis=-1)
         incr = delta_H.sum(axis=0)
+        # expm1 preserves tiny interval mass; survival carries finite-horizon unresolved mass.
         interval_mass = survival[:, :-1] * -np.expm1(-incr)
+        # A zero-hazard interval has no event mass; changing within-interval shares remain approximate.
         shares = np.divide(delta_H, incr, out=np.zeros_like(delta_H), where=incr > 0)
         result = (shares * interval_mass).sum(axis=-1)
     return _finite_result(result, "integrate_control")
@@ -432,6 +665,38 @@ def calculate_pitch_control(
     model: PitchControlModel,
     store_cumulative_hazards: bool = False,
 ) -> PitchControlResult:
+    """Evaluate the complete baseline race on aligned metric snapshot arrays.
+
+    Parameters
+    ----------
+    positions, velocities : array_like, shape (N,2)
+        Aligned finite player geometry, metres and metres/second.
+    ball_position : array_like, shape (2,)
+        Finite ball coordinates in the same frame.
+    targets : array_like, shape (G,2)
+        Finite nonempty target coordinates; arbitrary order is preserved.
+    control_rates : array_like, shape (N,)
+        Finite nonnegative individual rates per second. These explicit values
+        govern hazards; configured team defaults do not override them.
+    model : PitchControlModel
+        Validated provisional parameters and integration resolution/horizon.
+    store_cumulative_hazards : bool, default False
+        Retain the actual all-player H tensor for downstream removal reuse.
+
+    Returns
+    -------
+    PitchControlResult
+        individual_control (N,G), residual (G,), targets (G,2), and optional H
+        (N,G,K), all numerical arrays Float64. Residual owns its data; targets
+        may alias an already-Float64 caller array.
+
+    Notes
+    -----
+    Core has no team/possession/role inference, file I/O or provider fields.
+    Include both goalkeepers in baseline upstream and rotate players, velocities,
+    ball and targets consistently. Finite-horizon probabilities describe model-based
+    first control, not calibrated pass completion or causal defensive effects.
+    """
     if not isinstance(model, PitchControlModel):
         raise TypeError("model must be a PitchControlModel")
     if not isinstance(store_cumulative_hazards, (bool, np.bool_)):
@@ -472,6 +737,7 @@ def calculate_pitch_control(
         survival,
     )
 
+    # Own the residual vector rather than retaining the full survival workspace through a view.
     residual = survival[:, -1].copy()
 
     return PitchControlResult(

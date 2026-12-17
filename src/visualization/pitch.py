@@ -1,3 +1,9 @@
+"""Snapshot and home-control display on centred metric pitches.
+
+Use consistent player, velocity, ball and surface coordinates. Home/away colors
+are independent of the model's attack/defense axis. Display arrows intentionally
+scale relative velocity displacement; they are not calibrated interception paths.
+"""
 from dataclasses import replace
 
 import matplotlib.pyplot as plt
@@ -213,6 +219,44 @@ def plot_pitch_control(
     alpha: float = 0.55,
     show_colorbar: bool = False,
 ) -> tuple[Figure, Axes]:
+    """Overlay a home-team baseline control surface on the matching snapshot.
+
+    Parameters
+    ----------
+    snapshot : MatchSnapshot
+        Geometry already in the intended display frame; no implicit rotation here.
+    home_pitch_control : ndarray, shape (G,)
+        Home-team control, not automatically the chosen defending team's surface.
+    targets : ndarray, shape (G,2)
+        Matching metric target coordinates in the snapshot frame. Caller supplies
+        a complete regular nondegenerate rectangular cell-centre grid.
+    show_velocities, show_labels : bool
+        Existing display options forwarded to plot_snapshot.
+    reaction_time : float
+        Seconds used for display displacement; quiver scale amplifies arrows.
+    ax : matplotlib.axes.Axes or None
+        Existing axes, or create the established snapshot figure.
+    anonymize : bool
+        Use shirt labels (provider ID fallback), rather than arbitrary row numbers.
+    alpha : float
+        Heatmap opacity.
+    show_colorbar : bool
+        Add the existing home-control colorbar.
+
+    Returns
+    -------
+    tuple of matplotlib.figure.Figure, matplotlib.axes.Axes
+        Existing visualization; target/value pairs are sorted jointly to y/x order.
+        Blue represents home control, red away-side emphasis, not attack/defense roles.
+
+    Notes
+    -----
+    Plot home control computed after normalization, or rotate geometry and target
+    pairs consistently. A defensive surface for away cannot simply be passed as home
+    control. Critical-defender outputs elsewhere are original player rows and must
+    be mapped through snapshot.player_ids/shirt_numbers before labeling. This is a
+    display check, not probability calibration. No fragility plotting API is implied.
+    """
     fig, ax = plot_snapshot(
         snapshot, show_velocities, show_labels, reaction_time, ax, anonymize=anonymize
     )
@@ -444,6 +488,26 @@ def _place_player_labels(ax, snapshot, cmap, player_s, arrows=None, *, anonymize
 
 
 def coord_norm(snapshot: MatchSnapshot):
+    """Rotate native geometry so the home team attacks towards positive x.
+
+    Parameters
+    ----------
+    snapshot : MatchSnapshot
+        Home attacking direction +1 or -1; unknown/other direction raises ValueError.
+
+    Returns
+    -------
+    MatchSnapshot
+        Same object when direction is +1; otherwise a dataclass replacement with
+        negated positions/velocities/ball and direction +1. Other arrays retain identity.
+
+    Notes
+    -----
+    Idempotent: the normalized direction flag prevents reversing twice. Home
+    is not necessarily attacking/defending in the analysis. No target surface is
+    accepted here: generate/evaluate targets afterward or transform existing target
+    pairs too. Gaussian spatial weights must use the same coordinate frame.
+    """
     if snapshot.home_attacking_direction == 1:
         return snapshot
     elif snapshot.home_attacking_direction == -1:
