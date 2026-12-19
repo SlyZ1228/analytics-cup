@@ -7,7 +7,7 @@
 
 Two defenses might control the same space yet differ in their dependence on individual players. Pressing can improve control while exposing other areas or isolating the presser.
 
-I develop a **defensive criticality framework** to identify points of failure and quantify changing defensive redundancy. Does gaining spatial control necessarily make a defense more robust?
+I develop a defensive criticality framework to identify points of failure, quantify defensive redundancy, and examine their evolution. As an application, I analyze pressing to see if gaining spatial control necessarily make a defense more robust?
 
 ## Methodology
 
