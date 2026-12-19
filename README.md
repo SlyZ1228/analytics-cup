@@ -1,7 +1,7 @@
 # Beyond Pitch Control: Measuring Defensive Fragility in Football
 
 *Zayan Niaz · PySport Analytics Cup II*  
-[Three-minute project presentation](REPLACE_WITH_YOUTUBE_URL)
+[Three-minute project presentation](https://www.youtube.com/watch?v=WMUACr21Su8)
 
 ## Motivation
 
