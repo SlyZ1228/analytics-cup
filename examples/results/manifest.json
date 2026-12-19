@@ -1,0 +1,224 @@
+{
+  "format": "pcfrag_derived_release_v1",
+  "purpose": "Compact derived model results; no raw tracking/events/geometry",
+  "study_id": "pcfrag_v1_0f115ebf8509f70d",
+  "study_config_sha256": "db839284546065c8688a5745927201bb6a8bacdfd4bf0ec1a46665edb60af2b6",
+  "study_data_revision": null,
+  "official_source_observed": {
+    "repository": "https://github.com/SkillCorner/opendata",
+    "revision": "4340d274572876239c154c90bc507a9b3250a656",
+    "root": "data",
+    "inventory_sha256": "4dd7a62f966046a8fde2563e69fd044997d471b213118aed436cb23ab1fdfad0",
+    "local_inventory_identical": false
+  },
+  "model": {
+    "reaction_time": 0.7,
+    "max_speed": 5.0,
+    "arrival_time_sigma": 0.45,
+    "ball_speed": 15.0,
+    "attackers_control_rate": 4.3,
+    "defenders_control_rate": 4.3,
+    "integration_step": 0.01,
+    "integration_horizon": 10.0,
+    "gridpoint_spacing": 2.5
+  },
+  "batch_size": 96,
+  "study_versions": {
+    "python": "3.13.2",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "polars": "2.2.0"
+  },
+  "tables": {
+    "frame_metrics.parquet": {
+      "rows": 49973,
+      "schema": {
+        "empirical_config_id": "String",
+        "analysis_config_id": "String",
+        "episode_id": "String",
+        "match_id": "Int64",
+        "period": "Int64",
+        "requested_frame": "Int64",
+        "defending_team_id": "Int64",
+        "attacking_team_id": "Int64",
+        "relative_time_s": "Float64",
+        "weight_scheme": "String",
+        "bandwidth_m": "Float64",
+        "defensive_control": "Float64",
+        "attacking_control": "Float64",
+        "mean_local_fragility": "Float64",
+        "max_individual_criticality": "Float64",
+        "dependency_concentration": "Float64",
+        "local_worst_case_control": "Float64",
+        "global_worst_case_control": "Float64",
+        "top_two_margin": "Float64",
+        "weighted_baseline_residual": "Float64",
+        "weighted_max_removal_residual": "Float64",
+        "baseline_residual_max": "Float64",
+        "removal_residual_max": "Float64",
+        "critical_defender_player_id": "Int64",
+        "second_player_id": "Int64",
+        "numerical_horizon_warning": "Boolean",
+        "dependency_defined": "Boolean",
+        "phase_role_status": "String",
+        "tracking_role_status": "String",
+        "physical_support": "Boolean",
+        "active_actor_count": "Int64"
+      },
+      "keys": [
+        "empirical_config_id",
+        "analysis_config_id",
+        "episode_id",
+        "requested_frame",
+        "weight_scheme"
+      ],
+      "bytes": 3860333,
+      "sha256": "7d83dc63afa1032dfd2c840e0b93b3d69dcd5f769358e7d836ef8b41e3ddc836"
+    },
+    "episode_context.parquet": {
+      "rows": 649,
+      "schema": {
+        "analysis_config_id": "String",
+        "episode_id": "String",
+        "match_id": "Int64",
+        "period": "Int64",
+        "defending_team_id": "Int64",
+        "attacking_team_id": "Int64",
+        "elapsed_duration_s": "Float64",
+        "continuous_original_role": "Boolean",
+        "tracking_agreement_sensitivity": "Boolean",
+        "all_ball_detected": "Boolean",
+        "both_teams_detected50": "Boolean",
+        "both_teams_detected80": "Boolean",
+        "all_players_detected": "Boolean"
+      },
+      "keys": [
+        "analysis_config_id",
+        "episode_id"
+      ],
+      "bytes": 8088,
+      "sha256": "955661de85d5bd67d06bc409d57591528fecd1eecc6e228edb96bb191a7a9d4b"
+    },
+    "evaluation_diagnostics.parquet": {
+      "rows": 7139,
+      "schema": {
+        "empirical_config_id": "String",
+        "analysis_config_id": "String",
+        "episode_id": "String",
+        "match_id": "Int64",
+        "period": "Int64",
+        "requested_frame": "Int64",
+        "defending_team_id": "Int64",
+        "attacking_team_id": "Int64",
+        "relative_time_s": "Float64",
+        "mass_error": "Float64",
+        "team_mass_error": "Float64",
+        "criticality_identity_error": "Float64",
+        "defense_sum_error": "Float64",
+        "attacker_gain_identity_error": "Float64",
+        "baseline_residual_max": "Float64",
+        "removal_residual_max": "Float64",
+        "numerical_horizon_warning": "Boolean",
+        "targets": "Int64",
+        "batch_size": "Int64",
+        "status": "String"
+      },
+      "keys": [
+        "empirical_config_id",
+        "analysis_config_id",
+        "episode_id",
+        "requested_frame"
+      ],
+      "bytes": 151158,
+      "sha256": "0bcd60d39d07f6f804dd9020a58f08cd3fb4ae1581a6c3d8f52fe957dd85da9e"
+    },
+    "player_metrics.parquet": {
+      "rows": 71390,
+      "schema": {
+        "empirical_config_id": "String",
+        "analysis_config_id": "String",
+        "episode_id": "String",
+        "match_id": "Int64",
+        "period": "Int64",
+        "requested_frame": "Int64",
+        "defending_team_id": "Int64",
+        "attacking_team_id": "Int64",
+        "relative_time_s": "Float64",
+        "weight_scheme": "String",
+        "player_id": "Int64",
+        "team_id": "Int64",
+        "individual_control": "Float64",
+        "individual_criticality": "Float64",
+        "absorbed_control": "Float64",
+        "replacement_capacity": "Float64",
+        "removed_defensive_control": "Float64",
+        "removal_residual": "Float64",
+        "replacement_defined": "Boolean",
+        "is_active_logical_presser": "Boolean",
+        "is_active_physical_member": "Boolean",
+        "is_chain_actor": "Boolean"
+      },
+      "keys": [
+        "empirical_config_id",
+        "analysis_config_id",
+        "episode_id",
+        "requested_frame",
+        "weight_scheme",
+        "player_id"
+      ],
+      "bytes": 3298338,
+      "sha256": "a4c914642a83de0dd9c973e63ecd19b5481651aeea31b0fe55e83e3fa100ecf6"
+    }
+  },
+  "checkpoints": {
+    "primary_0": {
+      "episodes": 649,
+      "gainers": 347,
+      "fragility_gain": 278,
+      "local_loss": 72,
+      "global_loss": 35
+    },
+    "primary_0.01": {
+      "episodes": 649,
+      "gainers": 321,
+      "fragility_gain": 242,
+      "local_loss": 32,
+      "global_loss": 10
+    },
+    "continuous_0": {
+      "episodes": 318,
+      "gainers": 173,
+      "fragility_gain": 142,
+      "local_loss": 45,
+      "global_loss": 24
+    },
+    "continuous_0.01": {
+      "episodes": 318,
+      "gainers": 159,
+      "fragility_gain": 126,
+      "local_loss": 21,
+      "global_loss": 7
+    },
+    "dynamic_0": {
+      "episodes": 649,
+      "gainers": 400,
+      "fragility_gain": 311,
+      "local_loss": 61,
+      "global_loss": 28
+    },
+    "dynamic_0.01": {
+      "episodes": 649,
+      "gainers": 376,
+      "fragility_gain": 269,
+      "local_loss": 25,
+      "global_loss": 13
+    }
+  },
+  "source_products_sha256": {
+    "frame_metrics.parquet": "b3f7f78c28098aa80f22430f9f919a94efea26b74910bef802e9e7ddf5ede364",
+    "player_metrics.parquet": "1caf4ba7a6d88d780ccd8f577470ca04d029bc372e324dce8c07eaa5a0df3328",
+    "evaluation_diagnostics.parquet": "4d08dfd4e7430e64c39e5b1fc6b701a1a4f9ebad89dea64bf63ccaf25b141b42"
+  },
+  "player_scope": "all ten outfield candidates, primary fixed_15m only",
+  "verification": "Guarded original read, recorded code hashes, unique keys, exact Float64/null-preserving sorted projections and Parquet roundtrips"
+}

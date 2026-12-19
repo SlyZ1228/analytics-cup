@@ -1,0 +1,3 @@
+# Keep versions and optional verification tools authoritative in pyproject.toml.
+# Run from the repository root: python -m pip install -r requirements.txt
+-e .[dev]

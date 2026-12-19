@@ -1,8 +1,31 @@
 /.venv/
 /data/
 __pycache__/
+analytics_cup.egg-info/
 AGENTS.md
 current_task.md
 update.md
 Metrica_PitchControl.py
+.ipynb_checkpoints/
+
+# Local audit notes and editing artifacts; compact examples/results stay visible.
+/test.py
+/case_diagnostics.txt
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.idea/
+.vscode/
+*.pyc
+*.pyo
+*.log
+*.tmp
+*.npz
+.env
+.env.*
+/raw_cache/
+/github_cache/
+/figures/*.mp4
+build/
+dist/
 

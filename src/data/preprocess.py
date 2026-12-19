@@ -5,6 +5,7 @@ This module does not define attacking/defending tactical roles, infer live play,
 or normalize direction. Numerical models consume downstream aligned snapshots.
 """
 import json
+from io import BytesIO
 from pathlib import Path
 
 import polars as pl
@@ -22,7 +23,7 @@ pl.Config.set_tbl_rows(50)
 pl.Config.set_tbl_cols(20)
 
 
-def process_metadata(match_id: int, *, raw_dir: Path = ROOT / "data/raw"):
+def process_metadata(match_id: int, *, raw_dir: Path = ROOT / "data/raw", source=None):
     """Read native match/roster metadata and preserve participation endpoints.
 
     Parameters
@@ -31,6 +32,9 @@ def process_metadata(match_id: int, *, raw_dir: Path = ROOT / "data/raw"):
         Inventory provider match identifier.
     raw_dir : pathlib.Path
         Existing raw data root; metadata remains the source of truth.
+    source : MemoryMatch, optional
+        Already acquired source bytes. Uses the identical metadata rules and
+        reports file availability from this bundle, without invented local paths.
 
     Returns
     -------
@@ -45,8 +49,13 @@ def process_metadata(match_id: int, *, raw_dir: Path = ROOT / "data/raw"):
     This is an in-memory transformation; persistence is handled separately.
     """
     match_dir = Path(raw_dir) / str(match_id)
-    with open(match_dir / f"{match_id}_match.json", "r", encoding="utf-8") as file:
-        meta = json.load(file)
+    if source is None:
+        with open(match_dir / f"{match_id}_match.json", "r", encoding="utf-8") as file:
+            meta = json.load(file)
+    else:
+        if source.match_id != match_id:
+            raise ValueError("Source bundle/match ID mismatch")
+        meta = json.loads(source.read("match.json"))
 
     if meta["id"] != match_id or isinstance(meta["id"], bool):
         raise ValueError(f"Metadata/inventory match ID mismatch: {match_id}")
@@ -75,11 +84,11 @@ def process_metadata(match_id: int, *, raw_dir: Path = ROOT / "data/raw"):
         "home_direction_p1": directions[meta["home_team_side"][0]],
         "home_direction_p2": directions[meta["home_team_side"][1]],
         "fps": DATASET_FPS,
-        "has_tracking": (
+        "has_tracking": source.contains("tracking_extrapolated.jsonl") if source is not None else (
             match_dir / f"{match_id}_tracking_extrapolated.jsonl"
         ).is_file(),
-        "has_dynamic_events": (match_dir / f"{match_id}_dynamic_events.csv").is_file(),
-        "has_phases": (match_dir / f"{match_id}_phases_of_play.csv").is_file(),
+        "has_dynamic_events": source.contains("dynamic_events.csv") if source is not None else (match_dir / f"{match_id}_dynamic_events.csv").is_file(),
+        "has_phases": source.contains("phases_of_play.csv") if source is not None else (match_dir / f"{match_id}_phases_of_play.csv").is_file(),
     }
 
     player_meta = []
@@ -188,6 +197,7 @@ def process_tracking(
     *,
     diagnostics: bool = False,
     raw_dir: Path = ROOT / "data/raw",
+    source=None,
 ):
     """Build one match frame/tracking tables with conservative past-only velocity QC.
 
@@ -202,6 +212,9 @@ def process_tracking(
         Include existing optional diagnostic output; does not redefine eligibility.
     raw_dir : pathlib.Path
         Existing raw JSONL root, processed one match at a time.
+    source : MemoryMatch, optional
+        Already acquired JSONL bytes. Identical parsing, QC and output schemas;
+        no raw file is written and local path behavior is unchanged when omitted.
 
     Returns
     -------
@@ -244,9 +257,11 @@ def process_tracking(
     # Some releases begin with thousands of null/empty audit frames. Infer across
     # the file rather than freezing the first 100 records' Null dtypes. This is
     # one DataFrame materialization; schema inference may perform an extra pass.
-    tracking = pl.read_ndjson(
-        match_dir / f"{match_id}_tracking_extrapolated.jsonl", infer_schema_length=None
-    )
+    if source is not None and source.match_id != match_id:
+        raise ValueError("Source bundle/match ID mismatch")
+    tracking_input = (match_dir / f"{match_id}_tracking_extrapolated.jsonl" if source is None
+                      else BytesIO(source.read("tracking_extrapolated.jsonl")))
+    tracking = pl.read_ndjson(tracking_input, infer_schema_length=None)
     tracking = _normalize_raw(tracking)
 
     p_id = pl.element().struct.field("player_id")

@@ -1,25 +1,32 @@
 """Raw-preserving event ingestion. IDs are match-local; coordinates remain unmodified."""
 import csv
 import hashlib
+from io import BytesIO, StringIO
 from pathlib import Path
 import polars as pl
 from src.data.event_schemas import EVENTS, PHASES, SOURCE_ENUMS
 from src.data.schemas import unique_keys
 
 
-def read_source(path: Path, schema: dict, match_id: int) -> pl.DataFrame:
-    """Enforce ordered UTF-8 CSV schema, row width, keys and finite numeric values."""
-    with Path(path).open(encoding='utf-8', newline='') as stream:
+def read_source(path: Path | bytes, schema: dict, match_id: int) -> pl.DataFrame:
+    """Enforce identical UTF-8 CSV validation for a local path or in-memory bytes.
+
+    Byte inputs retain their SHA-256 and canonical provider basename. Remote URL
+    and revision provenance are recorded separately by the acquiring source.
+    """
+    raw = path if isinstance(path, bytes) else Path(path).read_bytes()
+    name = (f'{match_id}_dynamic_events.csv' if list(schema)==list(EVENTS) else f'{match_id}_phases_of_play.csv') if isinstance(path, bytes) else Path(path).name
+    with StringIO(raw.decode('utf-8'), newline='') as stream:
         reader = csv.reader(stream)
         if next(reader, None) != list(schema):
-            raise ValueError(f'Unexpected ordered header: {path}')
+            raise ValueError(f'Unexpected ordered header: {name}')
         bool_indices=[i for i,t in enumerate(schema.values()) if t==pl.Boolean]
         for number, row in enumerate(reader, 1):
             if len(row) != len(schema):
-                raise ValueError(f'Malformed data row {number}: {path}')
+                raise ValueError(f'Malformed data row {number}: {name}')
             if any(row[i] not in ('','true','false','True','False') for i in bool_indices):
                 raise ValueError(f'Non-Boolean source flag at row {number}')
-    df = pl.read_csv(path, schema=schema)
+    df = pl.read_csv(BytesIO(raw), schema=schema)
     if not df.height or df['match_id'].null_count() or df['match_id'].unique().to_list() != [match_id]:
         raise ValueError('Empty source or conflicting match identity')
     unique_keys(df, ['match_id', 'index'])
@@ -35,7 +42,7 @@ def read_source(path: Path, schema: dict, match_id: int) -> pl.DataFrame:
             raise ValueError(f'Nonfinite {c}')
     for c,allowed in SOURCE_ENUMS['events' if list(schema)==list(EVENTS) else 'phases'].items():
         if df.filter(pl.col(c).is_not_null() & ~pl.col(c).is_in(allowed)).height:raise ValueError(f'Unreviewed source enum: {c}')
-    return df.with_columns(pl.Series('source_row_number', range(1,df.height+1),dtype=pl.UInt32),pl.lit(Path(path).name).alias('source_file'),pl.lit(hashlib.sha256(Path(path).read_bytes()).hexdigest()).alias('source_sha256'),pl.lit('skillcorner_observed_20261216_v1').alias('source_schema_version'))
+    return df.with_columns(pl.Series('source_row_number', range(1,df.height+1),dtype=pl.UInt32),pl.lit(name).alias('source_file'),pl.lit(hashlib.sha256(raw).hexdigest()).alias('source_sha256'),pl.lit('skillcorner_observed_20261216_v1').alias('source_schema_version'))
 
 
 def anchor_fields(df: pl.DataFrame, frames: pl.DataFrame) -> pl.DataFrame:

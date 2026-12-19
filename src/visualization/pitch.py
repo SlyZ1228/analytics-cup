@@ -4,6 +4,7 @@ Use consistent player, velocity, ball and surface coordinates. Home/away colors
 are independent of the model's attack/defense axis. Display arrows intentionally
 scale relative velocity displacement; they are not calibrated interception paths.
 """
+
 from dataclasses import replace
 
 import matplotlib.pyplot as plt
@@ -199,10 +200,6 @@ def plot_snapshot(
             anonymize=anonymize,
         )
 
-    print(f"{snapshot.positions.shape}, {snapshot.extrapolated_mask.shape}")
-    print(snapshot.extrapolated_mask)
-    print(snapshot.positions[snapshot.extrapolated_mask])
-
     return fig, ax
 
 
@@ -257,60 +254,140 @@ def plot_pitch_control(
     be mapped through snapshot.player_ids/shirt_numbers before labeling. This is a
     display check, not probability calibration. No fragility plotting API is implied.
     """
-    fig, ax = plot_snapshot(
-        snapshot, show_velocities, show_labels, reaction_time, ax, anonymize=anonymize
-    )
-
-    pc = np.asarray(home_pitch_control, dtype=float)
-    coords = np.asarray(targets, dtype=float)
-    if pc.ndim != 1 or coords.shape != (pc.size, 2):
-        raise ValueError(
-            f"Expected home_pitch_control shape (G,) and targets shape (G, 2), "
-            f"got {pc.shape} and {coords.shape}."
-        )
-
-    # Reconstruct the 2D (n_y, n_x) grid safely regardless of row order
-    x_centers = np.unique(coords[:, 0])
-    y_centers = np.unique(coords[:, 1])
-    n_x, n_y = len(x_centers), len(y_centers)
-    if n_x * n_y != pc.size:
-        raise ValueError("targets must form a complete regular rectangular grid.")
-
-    order = np.lexsort((coords[:, 0], coords[:, 1]))
-    grid_pc = pc[order].reshape(n_y, n_x)
-
-    # Expand by half a cell so the heatmap reaches the exact pitch touchlines
-    dx = float(np.median(np.diff(x_centers))) if n_x > 1 else 0.0
-    dy = float(np.median(np.diff(y_centers))) if n_y > 1 else 0.0
-    extent = (
-        x_centers[0] - 0.5 * dx,
-        x_centers[-1] + 0.5 * dx,
-        y_centers[0] - 0.5 * dy,
-        y_centers[-1] + 0.5 * dy,
-    )
-
-    # Save mplsoccer's pitch padding and axis orientation before imshow mutates them
-    xlim, ylim = ax.get_xlim(), ax.get_ylim()
-
-    im = ax.imshow(
-        grid_pc,
-        origin="lower",
-        extent=extent,
-        cmap="bwr_r",  # 0.0 = red (away), 0.5 = white, 1.0 = blue (home)
+    return plot_spatial_surface(
+        snapshot=snapshot,
+        values=home_pitch_control,
+        targets=targets,
+        show_velocities=show_velocities,
+        show_labels=show_labels,
+        reaction_time=reaction_time,
+        ax=ax,
+        anonymize=anonymize,
+        cmap="bwr_r",
         vmin=0.0,
         vmax=1.0,
-        interpolation="bilinear",  # smooth gradient that stays strictly within [0, 1]
         alpha=alpha,
-        zorder=1,  # below arrows (zorder=2) and players (zorder=3)
+        show_colorbar=show_colorbar,
+        colorbar_label="Home Pitch Control",
+        colorbar_ticks=[0.0, 0.25, 0.5, 0.75, 1.0],
+    )
+
+
+def plot_spatial_surface(
+    snapshot: MatchSnapshot,
+    values: NDArray,
+    targets: NDArray,
+    show_velocities: bool = True,
+    show_labels: bool = False,
+    reaction_time: float = 0.7,
+    ax: Axes | None = None,
+    *,
+    anonymize: bool = True,
+    cmap="viridis",
+    vmin: float = 0.0,
+    vmax: float = 1.0,
+    norm=None,
+    alpha: float = 0.65,
+    interpolation: str = "bilinear",
+    title: str | None = None,
+    show_colorbar: bool = True,
+    colorbar_label: str | None = None,
+    colorbar_ticks=None,
+    colorbar_ticklabels=None,
+) -> tuple[Figure, Axes]:
+    """Plot a scalar spatial surface over a matching tracking snapshot.
+
+    Values and targets must correspond in the same coordinate frame
+    as the snapshot. Targets must form a complete, regular rectangular
+    grid of cell centers.
+
+    Continuous and categorical surfaces are supported through configurable
+    colormaps, normalization, and interpolation. NaN values are masked.
+    """
+
+    values = np.ma.masked_invalid(np.ma.asarray(values, dtype=float))
+    coords = np.asarray(targets, dtype=float)
+
+    if values.ndim != 1 or coords.shape != (values.size, 2):
+        raise ValueError("Expected values of shape (G,) and targets of shape (G, 2).")
+
+    if not np.isfinite(coords).all():
+        raise ValueError("Target coordinates must be finite.")
+
+    x_centers = np.unique(coords[:, 0])
+    y_centers = np.unique(coords[:, 1])
+
+    n_x = len(x_centers)
+    n_y = len(y_centers)
+
+    if n_x < 2 or n_y < 2 or n_x * n_y != values.size:
+        raise ValueError("Targets must form a complete rectangular grid.")
+
+    if np.unique(coords, axis=0).shape[0] != values.size:
+        raise ValueError("Duplicate target coordinates detected.")
+
+    dx = np.diff(x_centers)
+    dy = np.diff(y_centers)
+
+    if not np.allclose(dx, dx[0]) or not np.allclose(dy, dy[0]):
+        raise ValueError("Target spacing must be regular.")
+
+    order = np.lexsort((coords[:, 0], coords[:, 1]))
+    surface = values[order].reshape(n_y, n_x)
+
+    extent = (
+        x_centers[0] - dx[0] / 2,
+        x_centers[-1] + dx[0] / 2,
+        y_centers[0] - dy[0] / 2,
+        y_centers[-1] + dy[0] / 2,
+    )
+
+    fig, ax = plot_snapshot(
+        snapshot,
+        show_velocities=show_velocities,
+        show_labels=show_labels,
+        reaction_time=reaction_time,
+        ax=ax,
+        anonymize=anonymize,
+    )
+
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+
+    normalization = {"norm": norm} if norm is not None else {"vmin": vmin, "vmax": vmax}
+
+    im = ax.imshow(
+        surface,
+        origin="lower",
+        extent=extent,
+        cmap=cmap,
+        interpolation=interpolation,
+        alpha=alpha,
+        zorder=1,
+        **normalization,
     )
 
     ax.set_xlim(xlim)
     ax.set_ylim(ylim)
 
+    if title is not None:
+        ax.set_title(title)
+
     if show_colorbar:
-        cbar = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02)
-        cbar.set_label("Home Pitch Control")
-        cbar.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
+        cbar = fig.colorbar(
+            im,
+            ax=ax,
+            fraction=0.03,
+            pad=0.02,
+        )
+
+        if colorbar_label is not None:
+            cbar.set_label(colorbar_label)
+
+        if colorbar_ticks is not None:
+            cbar.set_ticks(colorbar_ticks)
+
+        if colorbar_ticklabels is not None:
+            cbar.set_ticklabels(colorbar_ticklabels)
 
     return fig, ax
 
